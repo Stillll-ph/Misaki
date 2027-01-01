@@ -1175,6 +1175,23 @@ def process_window(img, y, x, height, width, params, marks=None, protect=None):
             None if sub_protect is None else sub_protect[sl])
 
 
+def _white_is_zero(path):
+    """
+    The file's white level if it is a TIFF that stores white as zero, else 0.
+
+    TIFF allows greyscale either way round (MinIsWhite), and tifffile hands
+    back the numbers as stored. Read as they are, such a scan shows as its own
+    negative - and is saved as one, since exports are always black-is-zero.
+    """
+    if not path.lower().endswith((".tif", ".tiff")):
+        return 0
+    with tifffile.TiffFile(path) as handle:
+        page = handle.series[0].keyframe
+        if page.photometric != tifffile.PHOTOMETRIC.MINISWHITE:
+            return 0
+        return (1 << int(page.bitspersample)) - 1
+
+
 def load_gray(path):
     """
     Load an image as a grayscale array on its own tonal scale.
@@ -1189,6 +1206,14 @@ def load_gray(path):
     brightness shift when the result goes back into an editor.
     """
     img = skio.imread(path)
+    white = _white_is_zero(path) if img.ndim == 2 else 0
+    if white:
+        # Turned the right way up here, on the file's own scale, because
+        # everything after this takes larger to mean brighter.
+        if img.dtype.kind == "f":
+            img = 1.0 - img
+        elif img.dtype.kind == "u":
+            img = white - img
 
     # Decide the depth from the file itself, before rgb2gray turns it to float.
     dtype = np.uint16 if img.dtype.itemsize > 1 else np.uint8
@@ -3365,7 +3390,7 @@ class DustRemovalApp(tk.Tk):
         if self._saving:
             return
         path = filedialog.askopenfilename(title="Open scan", filetypes=OPEN_TYPES)
-        if path:
+        if path and self._may_discard():
             self.queue, self.queue_pos = [], -1
             self.load_path(path)
 
@@ -3382,30 +3407,77 @@ class DustRemovalApp(tk.Tk):
             messagebox.showinfo("Nothing to open",
                                 "No scans found in %s." % folder)
             return
+        if not self._may_discard():
+            return
+        previous = self.queue, self.queue_pos
         self.queue, self.queue_pos = paths, -1
-        self._queue_go(0)
+        if not self._queue_go(0):
+            # Nothing in the folder opened, so whatever was being worked on
+            # is still on screen and its queue still applies.
+            self.queue, self.queue_pos = previous
+            self._refresh_queue_state()
 
-    def _queue_go(self, pos):
-        target = self.queue[pos]
-        self.load_path(target)
-        if self.path == target:         # load_path reports failure itself
-            self.queue_pos = pos
+    def _queue_go(self, pos, delta=1):
+        """
+        Open the scan at `pos`, or the nearest one past it that will open.
+
+        A file that cannot be read is dropped from the queue and the next one
+        in the same direction is tried. Left in, it would be a wall: the
+        position only moves when a scan opens, so every step would land on the
+        same bad file again. They are reported together once the move is over,
+        because a folder of them would otherwise be a dialog each.
+        """
+        failed = []
+        opened = False
+        while 0 <= pos < len(self.queue):
+            error = self._load(self.queue[pos])
+            if error is None:
+                self.queue_pos = pos
+                opened = True
+                break
+            failed.append((os.path.basename(self.queue.pop(pos)), error))
+            # What followed has moved down into `pos`; going back, the next to
+            # try is one lower, and the current scan has moved down with it.
+            if delta < 0:
+                self.queue_pos -= 1
+                pos -= 1
         self._refresh_queue_state()
+        if failed:
+            lines = ["%s: %s" % item for item in failed[:5]]
+            if len(failed) > 5:
+                lines.append("and %d more" % (len(failed) - 5))
+            messagebox.showwarning(
+                "Could not open every scan",
+                "Left out of the queue:\n\n" + "\n".join(lines))
+        return opened
 
     def _unsaved(self):
         """
         Whether moving on would discard something.
 
-        Work is a mark drawn or a render held. It counts as saved only while
-        the marks are the ones that were saved and the render, if there is
-        one, is the render that was written - so a mark added or a render
-        redone after the save makes the scan unfinished again.
+        Work is a mark or protection painted, or a render held. It counts as
+        saved only while the marks are the ones that were saved and the
+        render, if there is one, is the render that was written - so a mark
+        added or a render redone after the save makes the scan unfinished
+        again.
         """
-        if not self.marks and self.render is None:
+        painted = bool(self.marks) or (self.protect_mask is not None
+                                       and self.protect_mask.any())
+        if not painted and self.render is None:
             return False
         if self._edit_seq != self._saved_seq:
             return True
         return self.render is not None and self.render_sig != self._saved_sig
+
+    def _may_discard(self):
+        """Ask before unsaved work is thrown away. True means carry on."""
+        if not self._unsaved():
+            return True
+        return messagebox.askyesno(
+            "Discard unsaved work?",
+            "%s has retouching or a render that has not been saved.\n\n"
+            "Discard it?" % os.path.basename(self.path),
+            icon="warning", default="no")
 
     def queue_step(self, delta, skip=False):
         if not self.queue or self._saving or self._rendering:
@@ -3416,7 +3488,7 @@ class DustRemovalApp(tk.Tk):
         # Reachable by keyboard while the button is greyed.
         if not skip and self._unsaved():
             return
-        self._queue_go(pos)
+        self._queue_go(pos, delta)
 
     def _refresh_queue_state(self):
         if not hasattr(self, "queue_bar"):
@@ -3438,15 +3510,25 @@ class DustRemovalApp(tk.Tk):
             state="disabled" if busy or held or last else "normal")
 
     def load_path(self, path):
-        """Load a scan from disk and show the first preview."""
+        """Open one scan, and say so if it cannot be read."""
+        error = self._load(path)
+        if error is not None:
+            messagebox.showerror("Could not open image", error)
+
+    def _load(self, path):
+        """
+        Load a scan from disk and show the first preview.
+
+        Returns None, or why the file could not be read. On failure the scan
+        already open is left as it was.
+        """
         self.status.config(text="Loading %s..." % os.path.basename(path))
         self.update_idletasks()
         try:
             img = load_gray(path)
         except Exception as exc:
-            messagebox.showerror("Could not open image", str(exc))
             self.status.config(text="Failed to open %s" % os.path.basename(path))
-            return
+            return str(exc) or type(exc).__name__
 
         # A portrait scan is turned on its side to work on, and turned back
         # to save. Everything in this window is laid out for a landscape
@@ -3502,6 +3584,7 @@ class DustRemovalApp(tk.Tk):
             self._start_survey()
         self._refresh_survey()
         self._schedule_preview(immediate=True)
+        return None
 
     def save_image(self):
         if self.image is None or self._saving or self._rendering:
@@ -3571,6 +3654,9 @@ class DustRemovalApp(tk.Tk):
             # pixels written are the pixels rendered.
             cleaned = np.ascontiguousarray(np.rot90(cleaned, 1))
         meta = self.source_meta
+        # What is being written, for `_unsaved`. Taken now for the same reason
+        # as the labels: a mark changed while the file is written is not in it.
+        self._saving_state = (self._edit_seq, self.render_sig)
 
         def work():
             try:
@@ -3594,7 +3680,7 @@ class DustRemovalApp(tk.Tk):
             downgraded = path.lower().endswith((".jpg", ".jpeg"))
             bits = 16 if (self.image.dtype == np.uint16 and not downgraded) else 8
             self.status.config(text="Saved %d-bit to %s" % (bits, path))
-            self._saved_seq, self._saved_sig = self._edit_seq, self.render_sig
+            self._saved_seq, self._saved_sig = self._saving_state
             self._refresh_queue_state()
             if snapshot is not None:
                 self._export_labels(*snapshot)
@@ -4922,6 +5008,8 @@ class DustRemovalApp(tk.Tk):
         if self._saving:
             self._close_when_done = True
             self.status.config(text="Finishing the save before closing...")
+            return
+        if not self._may_discard():
             return
         self._closing = True
         if self._drain_job is not None:
