@@ -3421,11 +3421,14 @@ class DustRemovalApp(tk.Tk):
         """
         Open the scan at `pos`, or the nearest one past it that will open.
 
-        A file that cannot be read is dropped from the queue and the next one
-        in the same direction is tried. Left in, it would be a wall: the
-        position only moves when a scan opens, so every step would land on the
-        same bad file again. They are reported together once the move is over,
-        because a folder of them would otherwise be a dialog each.
+        A file that cannot be read is stepped over and the next one in the same
+        direction is tried. Stopping there would be a wall: the position only
+        moves when a scan opens, so every step would land on the same bad file
+        again. It keeps its place in the queue, because the fault is not always
+        the file's: a network drive that drops for a moment fails every scan
+        left, and one still being exported opens a minute later. They are
+        reported together once the move is over, because a folder of them would
+        otherwise be a dialog each.
         """
         failed = []
         opened = False
@@ -3435,12 +3438,8 @@ class DustRemovalApp(tk.Tk):
                 self.queue_pos = pos
                 opened = True
                 break
-            failed.append((os.path.basename(self.queue.pop(pos)), error))
-            # What followed has moved down into `pos`; going back, the next to
-            # try is one lower, and the current scan has moved down with it.
-            if delta < 0:
-                self.queue_pos -= 1
-                pos -= 1
+            failed.append((os.path.basename(self.queue[pos]), error))
+            pos += delta
         self._refresh_queue_state()
         if failed:
             lines = ["%s: %s" % item for item in failed[:5]]
@@ -3448,7 +3447,7 @@ class DustRemovalApp(tk.Tk):
                 lines.append("and %d more" % (len(failed) - 5))
             messagebox.showwarning(
                 "Could not open every scan",
-                "Left out of the queue:\n\n" + "\n".join(lines))
+                "Passed over:\n\n" + "\n".join(lines))
         return opened
 
     def _unsaved(self):
